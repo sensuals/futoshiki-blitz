@@ -1,12 +1,13 @@
 import os
 import sys
 
-PEERS = {}
-UNITS = {}
+HIGH = bytes(d.bit_length() for d in range(256))
+POP = bytes(d.bit_count() for d in range(256))
+LAYOUT = {}
 
 
 def layout(n):
-    got = PEERS.get(n)
+    got = LAYOUT.get(n)
     if got is not None:
         return got
     peers = []
@@ -17,17 +18,23 @@ def layout(n):
             peers.append(ps)
     units = [[r * n + k for k in range(n)] for r in range(n)]
     units += [[k * n + c for k in range(n)] for c in range(n)]
-    PEERS[n] = (peers, units)
-    return peers, units
+    dbit = [(1 << (i // n)) | (1 << (n + i % n)) for i in range(n * n)]
+    got = (peers, units, dbit)
+    LAYOUT[n] = got
+    return got
 
 
-def propagate(dom, peers, units, less, greater, queue):
+def propagate(dom, n, peers, units, dbit, less, greater, queue):
     inq = bytearray(len(dom))
+    dirty = (1 << (2 * n)) - 1 if len(queue) > 1 else dbit[queue[0]]
     for i in queue:
         inq[i] = 1
+    head = 0
+    full = (1 << n) - 1
     while True:
-        while queue:
-            i = queue.pop()
+        while head < len(queue):
+            i = queue[head]
+            head += 1
             inq[i] = 0
             d = dom[i]
             if d == 0:
@@ -41,47 +48,55 @@ def propagate(dom, peers, units, less, greater, queue):
                         if new == 0:
                             return False
                         dom[p] = new
+                        dirty |= dbit[p]
                         if not inq[p]:
                             inq[p] = 1
                             queue.append(p)
             # i < j: j sits above the smallest value i can take
-            low = (d & -d).bit_length()
-            cut = ~((1 << low) - 1)
-            for j in less[i]:
-                old = dom[j]
-                new = old & cut
-                if new != old:
-                    if new == 0:
-                        return False
-                    dom[j] = new
-                    if not inq[j]:
-                        inq[j] = 1
-                        queue.append(j)
+            if less[i]:
+                cut = ~((1 << (d & -d).bit_length()) - 1)
+                for j in less[i]:
+                    old = dom[j]
+                    new = old & cut
+                    if new != old:
+                        if new == 0:
+                            return False
+                        dom[j] = new
+                        dirty |= dbit[j]
+                        if not inq[j]:
+                            inq[j] = 1
+                            queue.append(j)
             # j < i: j sits below the largest value i can take
-            high = d.bit_length()
-            cut = (1 << (high - 1)) - 1
-            for j in greater[i]:
-                old = dom[j]
-                new = old & cut
-                if new != old:
-                    if new == 0:
-                        return False
-                    dom[j] = new
-                    if not inq[j]:
-                        inq[j] = 1
-                        queue.append(j)
-        # hidden singles: a value with one home in a row or column goes there
+            if greater[i]:
+                cut = (1 << (HIGH[d] - 1)) - 1
+                for j in greater[i]:
+                    old = dom[j]
+                    new = old & cut
+                    if new != old:
+                        if new == 0:
+                            return False
+                        dom[j] = new
+                        dirty |= dbit[j]
+                        if not inq[j]:
+                            inq[j] = 1
+                            queue.append(j)
+        # Rows and columns that changed since their last look: a value
+        # with no home is a contradiction, a value with one home goes
+        # there (hidden single).
         moved = False
-        for unit in units:
-            once = 0
-            twice = 0
-            placed = 0
+        while dirty:
+            ub = dirty & -dirty
+            dirty ^= ub
+            unit = units[ub.bit_length() - 1]
+            once = twice = placed = 0
             for i in unit:
                 d = dom[i]
                 twice |= once & d
                 once |= d
                 if d & (d - 1) == 0:
                     placed |= d
+            if once != full:
+                return False
             hidden = once & ~twice & ~placed
             while hidden:
                 bit = hidden & -hidden
@@ -89,6 +104,7 @@ def propagate(dom, peers, units, less, greater, queue):
                 for i in unit:
                     if dom[i] & bit:
                         dom[i] = bit
+                        dirty |= dbit[i]
                         if not inq[i]:
                             inq[i] = 1
                             queue.append(i)
@@ -98,18 +114,21 @@ def propagate(dom, peers, units, less, greater, queue):
             return True
 
 
-def search(dom, peers, units, less, greater, degree):
+def search(dom, n, peers, units, dbit, less, greater, weight):
+    # Branch on the cell with the fewest values per unit of weight
+    # (dom/wdeg): weight starts as the inequality degree and grows
+    # each time a branch on that cell fails.
     best = -1
-    best_size = 99
-    best_deg = -1
+    best_size = 0
+    best_weight = 0
     for i, d in enumerate(dom):
-        size = d.bit_count()
-        if 1 < size < best_size or (size == best_size and degree[i] > best_deg):
-            best = i
-            best_size = size
-            best_deg = degree[i]
-            if size == 2 and degree[i] >= 4:
-                break
+        size = POP[d]
+        if size > 1:
+            w = weight[i]
+            if best < 0 or size * (1 + best_weight) < best_size * (1 + w):
+                best = i
+                best_size = size
+                best_weight = w
     if best < 0:
         return dom
     d = dom[best]
@@ -118,10 +137,11 @@ def search(dom, peers, units, less, greater, degree):
         d ^= bit
         trial = dom[:]
         trial[best] = bit
-        if propagate(trial, peers, units, less, greater, [best]):
-            got = search(trial, peers, units, less, greater, degree)
+        if propagate(trial, n, peers, units, dbit, less, greater, [best]):
+            got = search(trial, n, peers, units, dbit, less, greater, weight)
             if got is not None:
                 return got
+        weight[best] += 1
     return None
 
 
@@ -146,7 +166,8 @@ def solve_batch(data):
             less[a].append(b)
             greater[b].append(a)
             edges.append((a, b))
-        # chain bounds: a run of t inequalities forces values apart by t
+        # Chain bounds: a run of t inequalities forces values apart by t,
+        # so each cell starts between its longest chain ends.
         lo = [1] * m
         hi = [n] * m
         for _ in range(n):
@@ -161,18 +182,17 @@ def solve_batch(data):
             if not changed:
                 break
         dom = [((1 << hi[i]) - 1) & ~((1 << (lo[i] - 1)) - 1) for i in range(m)]
-        queue = list(range(m))
         for i, v in enumerate(grid):
             if v:
                 dom[i] = 1 << (v - 1)
-        peers, units = layout(n)
-        degree = [len(less[i]) + len(greater[i]) for i in range(m)]
-        propagate(dom, peers, units, less, greater, queue)
-        dom = search(dom, peers, units, less, greater, degree)
+        peers, units, dbit = layout(n)
+        weight = [len(less[i]) + len(greater[i]) for i in range(m)]
+        propagate(dom, n, peers, units, dbit, less, greater, list(range(m)))
+        dom = search(dom, n, peers, units, dbit, less, greater, weight)
         for r in range(n):
             base = r * n
             for c in range(n):
-                out.append(48 + dom[base + c].bit_length())
+                out.append(48 + HIGH[dom[base + c]])
                 out.append(32 if c + 1 < n else 10)
     return bytes(out)
 
@@ -188,8 +208,8 @@ def main():
                     data = fh.read()
                 with open(os.path.join(out_dir, name[:-3] + ".out"), "wb") as fh:
                     fh.write(solve_batch(data))
-    else:
-        sys.stdout.buffer.write(solve_batch(sys.stdin.buffer.read()))
+        os._exit(0)
+    sys.stdout.buffer.write(solve_batch(sys.stdin.buffer.read()))
 
 
 main()
